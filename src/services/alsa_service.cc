@@ -78,6 +78,7 @@ namespace wavplayeralsa
 	    	SampleTypeFloat = 2
 	    };
 	    static const char *SampleTypeToString(SampleType sample_type);
+	    static bool IsHostLittleEndian() { const uint16_t one = 1; return *reinterpret_cast<const uint8_t *>(&one) == 1; }
 		bool GetFormatForAlsa(snd_pcm_format_t &out_format) const;
 
 		// from file
@@ -87,6 +88,9 @@ namespace wavplayeralsa
 	    SampleType sample_type_ = SampleTypeSigned;
 	    unsigned int bytes_per_sample_ = 2;
 	    uint64_t total_frame_in_file_ = 0;
+	    // compressed files (mp3) can't be passed to alsa as raw bytes. libsndfile decodes them
+	    // into 16 bit signed samples in the machine's native byte order (readf)
+	    bool decode_to_pcm16_ = false;
 
 	    // calculated
 		unsigned int bytes_per_frame_ = 1;
@@ -153,7 +157,15 @@ namespace wavplayeralsa
 		int major_type = snd_file_.format() & SF_FORMAT_TYPEMASK;
 		int minor_type = snd_file_.format() & SF_FORMAT_SUBMASK;
 
-		switch(minor_type) {
+		decode_to_pcm16_ = (major_type == SF_FORMAT_MPEG);
+		if(decode_to_pcm16_) {
+			// libsndfile decodes mpeg with libmpg123 (gapless: the encoder delay and padding are
+			// removed using the LAME/Xing header, so frame 0 is the first frame of the song)
+			bytes_per_sample_ = sizeof(short);
+			sample_type_ = SampleTypeSigned;
+			is_endian_little_ = IsHostLittleEndian();
+		}
+		else switch(minor_type) {
 			case SF_FORMAT_PCM_S8: 
 				bytes_per_sample_ = 1;
 				sample_type_ = SampleTypeSigned;
@@ -190,6 +202,9 @@ namespace wavplayeralsa
 				break;
 			case SF_FORMAT_AIFF:
 				is_endian_little_ = false;
+				break;
+			case SF_FORMAT_MPEG:
+				// decoded to native endian above
 				break;
 			default:
 				std::stringstream err_desc;
@@ -464,7 +479,11 @@ namespace wavplayeralsa
 				throw std::runtime_error(err_desc.str());
 			}
 		}
-		else if(frames_to_deliver == 0) {
+		else if(frames_to_deliver < (snd_pcm_sframes_t)(frame_rate_ / 100)) {
+			// the alsa buffer holds seconds of audio, so there is no need to top it up a few
+			// frames at a time. some cards (hifiberry) report the hw position with fine granularity,
+			// so avail is almost never 0, and writing every few frames is a busy loop of syscalls.
+			// wait until at least 10 ms of audio fits.
 			alsa_wait_timer_.expires_from_now(boost::posix_time::millisec(5));
 			alsa_wait_timer_.async_wait(std::bind(&AlsaPlaybackService::FramesToPcmTransferLoop, this, std::placeholders::_1));
 			return;
@@ -475,21 +494,28 @@ namespace wavplayeralsa
 		frames_to_deliver = std::min(frames_to_deliver, frames_capacity_in_buffer_);
 
 		// read the frames from the file. TODO: what if readRaw fails?
-		char buffer_for_transfer[TRANSFER_BUFFER_SIZE];
+		alignas(8) char buffer_for_transfer[TRANSFER_BUFFER_SIZE];
 		
 		bool start_in_future = (curr_position_frames_ < 0);
 		if(!start_in_future) {
-			unsigned int bytes_to_deliver = frames_to_deliver * bytes_per_frame_;
-			bytes_to_deliver = snd_file_.readRaw(buffer_for_transfer, bytes_to_deliver);
-			if(bytes_to_deliver < 0) {
-				err_desc << "Failed reading raw frames from snd file. returned: " << sf_error_number(bytes_to_deliver);
-				throw std::runtime_error(err_desc.str());				
+			sf_count_t frames_read;
+			if(decode_to_pcm16_) {
+				frames_read = snd_file_.readf(reinterpret_cast<short *>(buffer_for_transfer), frames_to_deliver);
 			}
-			if(bytes_to_deliver == 0) {
+			else {
+				sf_count_t bytes_read = snd_file_.readRaw(buffer_for_transfer, frames_to_deliver * bytes_per_frame_);
+				frames_read = (bytes_read < 0) ? bytes_read : bytes_read / bytes_per_frame_;
+			}
+			if(frames_read < 0) {
+				err_desc << "Failed reading frames from snd file. error: " << snd_file_.strError();
+				throw std::runtime_error(err_desc.str());
+			}
+			if(frames_read == 0) {
 				logger_->info("play_seq_id: {}. done writing all frames to pcm. waiting for audio device to play remaining frames in the buffer", play_seq_id_);
 				ios_.post(std::bind(&AlsaPlaybackService::PcmDrainLoop, this, boost::system::error_code()));
 				return;
 			}
+			frames_to_deliver = frames_read;
 		}
 		else {
 			frames_to_deliver = std::min(frames_to_deliver, (snd_pcm_sframes_t)-curr_position_frames_);
@@ -547,6 +573,12 @@ namespace wavplayeralsa
 		snd_pcm_sframes_t delay = 0;
 
 		if( (err = snd_pcm_delay(alsa_playback_handle_, &delay)) < 0) {
+			// -EPIPE is an underrun: there is no position to report. at the end of a song it is
+			// expected (the last frames played out, PcmDrainLoop then sees the stream stopped
+			// and ends normally); while transferring, the next snd_pcm_avail_update reports it.
+			if(err == -EPIPE) {
+				return;
+			}
 			std::stringstream err_desc;
 			err_desc << "cannot query current offset in buffer (" << snd_strerror(err) << ")";
 			throw std::runtime_error(err_desc.str());
@@ -557,17 +589,23 @@ namespace wavplayeralsa
 			return;
 		}
 		int64_t pos_in_frames = curr_position_frames_ - delay;
-		int64_t ms_since_audio_file_start = ((pos_in_frames * (int64_t)1000) / (int64_t)frame_rate_);
+		// computed in microseconds and rounded once at the end: truncating both the position and
+		// the clock to ms added up to 2 ms of jitter
+		int64_t us_since_audio_file_start = (pos_in_frames * (int64_t)1000000) / (int64_t)frame_rate_;
+		int64_t ms_since_audio_file_start = us_since_audio_file_start / 1000;
 
 		struct timeval tv;
 		gettimeofday(&tv, NULL);
-		// convert sec to ms and usec to ms
-		uint64_t curr_time_ms_since_epoch = (uint64_t)(tv.tv_sec) * 1000 + (uint64_t)(tv.tv_usec) / 1000;
-		uint64_t audio_file_start_time_ms_since_epoch = (int64_t)curr_time_ms_since_epoch - ms_since_audio_file_start;
+		int64_t curr_time_us_since_epoch = (int64_t)(tv.tv_sec) * 1000000 + (int64_t)(tv.tv_usec);
+		uint64_t audio_file_start_time_ms_since_epoch = (uint64_t)((curr_time_us_since_epoch - us_since_audio_file_start + 500) / 1000);
 
-		int64_t diff_from_prev = audio_file_start_time_ms_since_epoch - audio_start_time_ms_since_epoch_;
-		// there might be small jittering, we don't want to update the value often.
-		if(diff_from_prev <= 1 && diff_from_prev >= -1)
+		int64_t diff_from_prev = (int64_t)audio_file_start_time_ms_since_epoch - (int64_t)audio_start_time_ms_since_epoch_;
+		// the estimate jitters by a few ms (the delay query and the clock read are not atomic).
+		// compared to the last *reported* value, so a real drift is still reported once it
+		// passes the threshold, while the jitter no longer sends a status (and a log line) every
+		// few ms
+		const int64_t REPORT_THRESHOLD_MS = 3;
+		if(diff_from_prev <= REPORT_THRESHOLD_MS && diff_from_prev >= -REPORT_THRESHOLD_MS)
 			return;
 
 		player_events_callback_->NewSongStatus(file_id_, play_seq_id_, audio_file_start_time_ms_since_epoch, 1.0);
